@@ -33,12 +33,12 @@ Pliki gry przygotowujesz sam na PC i kopiujesz na kartę SD (instrukcja niżej).
 
 1. Skopiuj folder `Move That Box! U [000500001C24A800]` na kartę SD do `sd:/install/`.
 2. Uruchom **Wup Installer GX2**, zainstaluj grę na pamięć wewnętrzną albo USB.
-3. Przygotuj pliki gry na PC (potrzebny Python 3 i ffmpeg):
-   - skopiuj folder gry ze Steam (ten z `www/`) do `www/` w repozytorium,
-   - uruchom `python3 wiiu/build_nwf.py` — powstanie `wiiu/app/`,
-   - skopiuj zawartość `wiiu/app/` **bez folderu `assets`** na kartę SD do:
-     `sd:/wiiu/sdcafiine/000500001C24A800/Move That Box/content/app/`
-     (czyli pliki `index.html`, `audio/`, `data/`, `fonts/`, `icon/`, `img/`, `js/`, `movies/`).
+3. Przygotuj pliki gry na PC (Python 3 z `Pillow` + ffmpeg). W folderze repozytorium uruchom:
+   ```
+   python3 wiiu/prepare_sd.py "C:\ścieżka\do\Move That Box ze Steam" "E:\"
+   ```
+   `E:\` to litera karty SD (można pominąć). Bez drugiego argumentu gotowy folder `wiiu`
+   znajdziesz w `wiiu/work_wup/sd_card/` — skopiuj go na kartę SD.
 4. W Aroma włącz plugin SDCafiine w menu pluginów (L + D-pad w dół + Minus), jeśli nie jest włączony.
 5. Uruchom kafelek **Move That Box! U** z menu Wii U.
 
@@ -77,6 +77,7 @@ we wszystkich językach, a kod produktu to `WUP-P-MTBX`.
 ## Co jest w repozytorium
 
 - `wiiu/build_nwf.py` — tworzy `wiiu/app/` z `www/` (deszyfrowanie, konwersja filmów, poprawki).
+- `wiiu/prepare_sd.py` — przygotowuje pliki gry na kartę SD z folderu gry ze Steam.
 - `wiiu/build_wup.py` — buduje WUP (`--slim`: bez plików gry + paczka SD, bez flagi: pełny).
 - `wiiu/README.md` — ta instrukcja.
 
@@ -150,12 +151,12 @@ You prepare the game files on your PC and copy them to the SD card.
 
 1. Copy the folder `Move That Box! U [000500001C24A800]` to `sd:/install/` on the SD card.
 2. Run **Wup Installer GX2** and install the game to internal memory or USB.
-3. Prepare the game files on your PC (Python 3 and ffmpeg required):
-   - copy the Steam game folder (the one with `www/`) into `www/` in the repository,
-   - run `python3 wiiu/build_nwf.py` — it creates `wiiu/app/`,
-   - copy the contents of `wiiu/app/` **without the `assets` folder** to the SD card at
-     `sd:/wiiu/sdcafiine/000500001C24A800/Move That Box/content/app/`
-     (files `index.html`, `audio/`, `data/`, `fonts/`, `icon/`, `img/`, `js/`, `movies/`).
+3. Prepare the game files on your PC (Python 3 with `Pillow` + ffmpeg). In the repository folder run:
+   ```
+   python3 wiiu/prepare_sd.py "C:\path\to\Move That Box from Steam" "E:\"
+   ```
+   `E:\` is your SD card drive letter (optional). Without the second argument the ready `wiiu`
+   folder is in `wiiu/work_wup/sd_card/` — copy it to the SD card.
 4. Enable the SDCafiine plugin in Aroma (L + D-pad Down + Minus) if it is off.
 5. Launch the **Move That Box! U** tile from the Wii U menu.
 
@@ -194,6 +195,7 @@ in all languages, and the product code is `WUP-P-MTBX`.
 ### Repository contents
 
 - `wiiu/build_nwf.py` — builds `wiiu/app/` from `www/` (decryption, movie conversion, patches).
+- `wiiu/prepare_sd.py` — prepares the game files for the SD card from the Steam game folder.
 - `wiiu/build_wup.py` — builds the WUP (`--slim`: no game files + SD pack; without the flag: full).
 - `wiiu/README.md` — this guide.
 
