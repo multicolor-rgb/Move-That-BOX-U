@@ -112,3 +112,119 @@ Pliki `www/`, `wiiu/app/`, `wiiu/work_wup/` i `wiiu/.tools/` nie są w repozytor
 - Gra **Move That Box!** jest komercyjna (Crashykk Games) — do publicznego portu potrzebna byłaby
   zgoda autora. Repozytorium i wydanie nie zawierają plików gry; każdy użytkownik musi mieć własną
   kopię ze Steam.
+
+---
+
+# English
+
+## Move That Box! U — Wii U port (Nintendo Web Framework)
+
+Port of **Move That Box!** (RPG Maker MV) to Wii U with Aroma, using **Nintendo Web Framework (NWF)**.
+
+### Required game (Steam)
+
+This release **does not include the game files**. You need your own copy of **Move That Box!** from Steam:
+
+https://store.steampowered.com/app/1769360/Move_That_Box/
+
+You prepare the game files on your PC and copy them to the SD card.
+
+### Two installation variants
+
+- **slim (recommended, for publishing)** — `python3 wiiu/build_wup.py --slim`:
+  the WUP contains only the wrapper (`index.html`, `js/wiiu_polyfills.js`, `js/wiiu_compat.js`),
+  no game files. The game files live on the SD card and are served by the **SDCafiine** plugin.
+  The WUP has a fixed title ID `000500001C24A800` and the tile name **Move That Box! U**.
+- **full (private use only)** — `python3 wiiu/build_wup.py`:
+  the WUP contains the whole game (about 170 MB) and gets a new title ID on every build.
+
+### Console requirements
+
+- Modded Wii U with **Aroma** (it already includes `PluginBackend.wms` and `ContentRedirectionModule.wms`).
+- **Wup Installer GX2** (or another WUP installer).
+- **SDCafiine** plugin: https://github.com/wiiu-env/sdcafiine_plugin/releases
+  — copy `sdcafiine.wps` to `sd:/wiiu/environments/aroma/plugins/`.
+- An SD card with enough free space (the game files are about 100 MB).
+
+### Slim installation (no game files)
+
+1. Copy the folder `Move That Box! U [000500001C24A800]` to `sd:/install/` on the SD card.
+2. Run **Wup Installer GX2** and install the game to internal memory or USB.
+3. Prepare the game files on your PC (Python 3 and ffmpeg required):
+   - copy the Steam game folder (the one with `www/`) into `www/` in the repository,
+   - run `python3 wiiu/build_nwf.py` — it creates `wiiu/app/`,
+   - copy the contents of `wiiu/app/` **without the `assets` folder** to the SD card at
+     `sd:/wiiu/sdcafiine/000500001C24A800/Move That Box/content/app/`
+     (files `index.html`, `audio/`, `data/`, `fonts/`, `icon/`, `img/`, `js/`, `movies/`).
+4. Enable the SDCafiine plugin in Aroma (L + D-pad Down + Minus) if it is off.
+5. Launch the **Move That Box! U** tile from the Wii U menu.
+
+The folder `sd:/wiiu/sdcafiine/000500001C24A800/` must keep this name, because the slim title ID
+never changes. Changing files on the SD card does not require reinstalling the WUP.
+
+### What changed in the game
+
+- Decryption of images (`.rpgmvp` → `.png`) and audio (`.rpgmvo` → `.ogg`).
+- Audio kept as **OGG Vorbis** (NWF has an Ogg decoder); movies converted from WebM to **MP4 (H.264 + AAC)**.
+- Forced **Canvas** renderer (no WebGL).
+- Steamworks plugin disabled (Steam achievements do not work on Wii U).
+- Timer plugin (`SRD_TimerUpgrade.js`) converted from `const`/`let` to ES5.
+- Added `js/wiiu_compat.js`: Wii U controller support through `nwf.input` (GamePad, Wii Remote,
+  Pro Controller) wired into the standard `navigator.getGamepads()` used by the game.
+- Added `js/wiiu_polyfills.js`: missing JS functions for the older WebKit in NWF.
+- Performance fixes: script/call caching, map and HUD refresh limits, no new `WindowLayer`
+  buffer every frame, full screen (`fitScreen`).
+- A red error message appears on screen if a JS error occurs (helps diagnose issues on the console).
+
+Game logic, maps and save format are unchanged. Old PC saves are not copied — on Wii U the game
+starts with a new save (saves go to NWF `localStorage`).
+
+### Menu look and boot screen
+
+`build_wup.py` generates the meta files from the game assets (Python with `Pillow` required):
+
+- `iconTex.tga` — 128×128 icon in the Wii U menu and installer (from `wiiu/app/icon/icon.png`),
+- `bootTvTex.tga` (1280×720) and `bootDrcTex.tga` (854×480) — boot screen on TV and GamePad
+  (game logo from `LogoEnding.png` + „Crashykk Games” logo from `IntroLOGO.png`),
+- `bootSound.btsnd` — 10-second boot sound from the menu music (`Title-Screen.ogg`).
+
+In the metadata (`meta.xml`, `appinfo.xml`) the tile name and publisher „Crashykk Games” are set
+in all languages, and the product code is `WUP-P-MTBX`.
+
+### Repository contents
+
+- `wiiu/build_nwf.py` — builds `wiiu/app/` from `www/` (decryption, movie conversion, patches).
+- `wiiu/build_wup.py` — builds the WUP (`--slim`: no game files + SD pack; without the flag: full).
+- `wiiu/README.md` — this guide.
+
+The folders `www/`, `wiiu/app/`, `wiiu/work_wup/` and `wiiu/.tools/` are not in the repository
+(they contain game files or large tools).
+
+### How to build the WUP and the SD pack
+
+1. Copy the Steam game into `www/` (it must contain `www/data/System.json` etc.).
+2. Prepare the tools in `wiiu/.tools/`:
+   - ffmpeg: file `wiiu/.tools/ffmpeg` (or `ffmpeg` in PATH),
+   - NWF-Homebrew: https://github.com/Ralcactus/NWF-Homebrew/releases/tag/Release
+     → unpack so that `wiiu/.tools/nwf/NWF_Homebrew/output/TheGame` and `wiiu/.tools/nwf/NWF_Homebrew/Tools/` exist,
+   - Java 8: `wiiu/.tools/jdk8u514-b01-jre/bin/java` (or `java` in PATH),
+   - NWF runtime assets: extract `app/runtime/data/disc/content/assets` from
+     `NWF_Homebrew/nwf_installer_1_9_5.exe` and copy it to `wiiu/.tools/nwf/runtime_assets/assets`,
+   - Pillow: `pip install pillow`.
+3. Build the app and the WUP:
+   ```
+   python3 wiiu/build_nwf.py
+   python3 wiiu/build_wup.py --slim
+   ```
+   Output:
+   - WUP: `wiiu/work_wup/Move That Box! U [000500001C24A800]/` (for `sd:/install/`),
+   - game files for SD: `wiiu/work_wup/sd_card/wiiu/sdcafiine/000500001C24A800/Move That Box/content/app/`
+     (copy the `wiiu` folder from `sd_card` to the SD card).
+
+### Legal note
+
+- NWF is a closed Nintendo SDK (for licensed developers only). This community tool uses the NWF 1.9.5
+  installer and is intended for private use on your own console only.
+- **Move That Box!** is a commercial game (Crashykk Games) — a public port would need the author's
+  permission. The repository and release do not contain game files; every user must own their own
+  Steam copy.
