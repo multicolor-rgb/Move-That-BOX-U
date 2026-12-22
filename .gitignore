@@ -1,0 +1,10 @@
+# Pliki gry (nie publikowac)
+www/
+wiiu/app/
+wiiu/MoveThatBox_NWF_app.zip
+
+# Wyniki budowy i narzedzia
+wiiu/work_wup/
+wiiu/.tools/
+wiiu/__pycache__/
+__pycache__/

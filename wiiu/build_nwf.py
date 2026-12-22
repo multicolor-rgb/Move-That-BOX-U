@@ -1,0 +1,1119 @@
+#!/usr/bin/env python3
+"""Prepare the Move That Box web build for Nintendo Web Framework (Wii U).
+
+What it does:
+- Copies www/ to wiiu/app/ (without PC saves, NW.js/Steam binaries).
+- Decrypts RPG Maker MV images (.rpgmvp -> .png) and audio (.rpgmvo -> .ogg).
+- Keeps audio as OGG (the NWF runtime has an Ogg Vorbis decoder, no AAC decoder).
+- Converts movies from WebM to H.264/AAC MP4.
+- Switches Community_Basic to the Canvas renderer and disables Archeia_Steamworks.
+- Turns off boot-time preloading in Galv_ImageCache (too many images for Wii U memory).
+- Converts ES6 syntax in plugins to ES5 (SRD_TimerUpgrade, QPlus, Preload Pictures).
+- Adds js/wiiu_compat.js: ES5 polyfills, NWF controller -> Gamepad API shim,
+  forced .ogg/.mp4 extensions.
+
+Usage:
+    python3 wiiu/build_nwf.py
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "www"
+OUT = ROOT / "wiiu" / "app"
+
+HEADER = bytes.fromhex("5250474d560000000003010000000000")  # RPGMV + ver 3.1 + zeros
+
+
+def find_ffmpeg():
+    env = os.environ.get("FFMPEG")
+    if env:
+        return env
+    local = ROOT / "wiiu" / ".tools" / "ffmpeg"
+    if local.is_file():
+        return str(local)
+    return shutil.which("ffmpeg")
+
+
+def copy_tree(src, dst):
+    skip_dirs = {"save", "node_modules"}
+    skip_prefixes = (
+        "greenworks",
+        "steam_",
+        "steam_api",
+        "sdkencryptedappticket",
+        "libsdkencryptedappticket",
+    )
+    skip_files = {"package.json", ".DS_Store", "Thumbs.db", "Credits.txt"}
+
+    def ignore(directory, names):
+        ignored = set()
+        rel = Path(directory).relative_to(src)
+        for name in names:
+            if name in skip_dirs:
+                ignored.add(name)
+            elif name in skip_files:
+                ignored.add(name)
+            elif rel.parts == ("js", "libs") and name.lower().startswith(skip_prefixes):
+                ignored.add(name)
+        return ignored
+
+    shutil.copytree(src, dst, ignore=ignore)
+
+
+def decrypt_dir(out_dir, key_hex):
+    key = bytes.fromhex(key_hex)
+    if len(key) < 16:
+        raise RuntimeError("Encryption key is too short")
+    count = 0
+    for path in sorted(out_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        ext = path.suffix.lower()
+        if ext == ".rpgmvp":
+            target = path.with_suffix(".png")
+        elif ext == ".rpgmvo":
+            target = path.with_suffix(".ogg")
+        elif ext == ".rpgmvm":
+            target = path.with_suffix(".m4a")
+        else:
+            continue
+        data = path.read_bytes()
+        if len(data) < 16 or data[:16] != HEADER:
+            raise RuntimeError("Unexpected RPG Maker header: %s" % path)
+        body = bytearray(data[16:])
+        for i in range(min(16, len(body))):
+            body[i] ^= key[i]
+        target.write_bytes(body)
+        path.unlink()
+        count += 1
+    return count
+
+
+def run(cmd):
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        sys.stderr.write("Command failed: %s\n%s\n" % (" ".join(map(str, cmd)), proc.stderr.decode("utf-8", "replace")))
+        raise RuntimeError("ffmpeg failed")
+
+
+def convert_movies(out_dir, ffmpeg):
+    if not ffmpeg:
+        return 0
+    count = 0
+    for path in sorted((out_dir / "movies").glob("*.webm")):
+        target = path.with_suffix(".mp4")
+        run([ffmpeg, "-y", "-loglevel", "error", "-i", str(path),
+             "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+             "-profile:v", "main", "-level", "4.0", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(target)])
+        path.unlink()
+        count += 1
+    return count
+
+
+def patch_system(out_dir):
+    path = out_dir / "data" / "System.json"
+    text = path.read_text(encoding="utf-8")
+    data = json.loads(text)
+    data["hasEncryptedImages"] = False
+    data["hasEncryptedAudio"] = False
+    path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+
+def patch_plugins(out_dir):
+    path = out_dir / "js" / "plugins.js"
+    text = path.read_text(encoding="utf-8")
+    match = re.search(r"var \$plugins\s*=\s*(\[.*\]);", text, re.S)
+    if not match:
+        raise RuntimeError("Could not parse js/plugins.js")
+    plugins = json.loads(match.group(1))
+    for plugin in plugins:
+        if plugin["name"] == "Community_Basic":
+            plugin["parameters"]["renderingMode"] = "canvas"
+        if plugin["name"] == "Archeia_Steamworks":
+            plugin["status"] = False
+        if plugin["name"] == "Galv_ImageCache":
+            # Puste listy = brak preloadu na starcie (na Wii U to setki obrazkow naraz).
+            for key in list(plugin["parameters"].keys()):
+                if key.startswith("Folder "):
+                    plugin["parameters"][key] = ""
+    new_text = "// Generated by RPG Maker.\n// Do not edit this file directly.\nvar $plugins =\n"
+    new_text += json.dumps(plugins, ensure_ascii=False, indent=0) + ";\n"
+    path.write_text(new_text, encoding="utf-8")
+
+
+def patch_es6(out_dir):
+    path = out_dir / "js" / "plugins" / "SRD_TimerUpgrade.js"
+    text = path.read_text(encoding="utf-8")
+    text = re.sub(r"\b(?:const|let)\b", "var", text)
+    path.write_text(text, encoding="utf-8")
+
+    # QPlus: szablonowy napis (backtick) -> ES5. Uzywany tylko w NW.js, ale stary
+    # JavaScriptCore na Wii U odrzuca caly plik przy bledzie skladni.
+    path = out_dir / "js" / "plugins" / "QPlus.js"
+    text = path.read_text(encoding="utf-8")
+    old = "extraMsg = `<br /><font color=\"white\">For more information, push ${consoleKey}</font>`;"
+    new = "extraMsg = '<br /><font color=\"white\">For more information, push ' + consoleKey + '</font>';"
+    if old in text:
+        text = text.replace(old, new)
+        path.write_text(text, encoding="utf-8")
+
+    # Preload Pictures (nieaktywny plugin): const -> var.
+    path = out_dir / "js" / "plugins" / "Preload Pictures.js"
+    if path.is_file():
+        text = path.read_text(encoding="utf-8")
+        text = re.sub(r"\b(?:const|let)\b", "var", text)
+        path.write_text(text, encoding="utf-8")
+
+
+DEBUG_EARLY = """        <pre id="wiiu-log" style="position:fixed;left:0;top:0;right:0;max-height:55%;overflow:hidden;z-index:99999;margin:0;padding:6px;background:rgba(0,0,0,0.72);color:#ffffff;font:17px monospace;line-height:1.25;white-space:pre-wrap;pointer-events:none;"></pre>
+        <pre id="wiiu-status" style="position:fixed;left:0;bottom:0;right:0;z-index:99999;margin:0;padding:6px;background:rgba(0,0,64,0.85);color:#ffff66;font:17px monospace;white-space:pre-wrap;pointer-events:none;"></pre>
+        <script type="text/javascript">
+        (function () {
+            var lines = [];
+            window.__wiiuLog = function (msg) {
+                try {
+                    lines.push(String(msg));
+                    if (lines.length > 12) lines.shift();
+                    var el = document.getElementById('wiiu-log');
+                    if (el) el.textContent = lines.join('\\n');
+                } catch (e) {}
+            };
+            window.__wiiuStatus = function (msg) {
+                try {
+                    var el = document.getElementById('wiiu-status');
+                    if (el) el.textContent = String(msg);
+                } catch (e) {}
+            };
+            window.addEventListener('error', function (ev) {
+                try {
+                    var msg;
+                    if (ev && ev.target && ev.target.tagName === 'SCRIPT') {
+                        msg = 'SCRIPT FAIL ' + (ev.target.src || '?');
+                    } else if (ev && (ev.message || ev.error)) {
+                        msg = 'ERR ' + (ev.message || String(ev.error)) + ' @ ' + (ev.filename || '?') + ':' + (ev.lineno || '?');
+                    } else {
+                        return;
+                    }
+                    window.__wiiuLog(msg);
+                } catch (e) {}
+            }, true);
+            window.__wiiuLog('html ok');
+        })();
+        </script>"""
+
+DEBUG_JS = r"""/* On-screen boot diagnostics for Wii U. */
+(function () {
+    'use strict';
+    var log = window.__wiiuLog || function () {};
+    var status = window.__wiiuStatus || function () {};
+    function wrap(obj, key, label) {
+        if (!obj || typeof obj[key] !== 'function') return;
+        var orig = obj[key];
+        obj[key] = function () {
+            log(label + ' ...');
+            try {
+                var r = orig.apply(this, arguments);
+                log(label + ' ok');
+                return r;
+            } catch (e) {
+                log(label + ' THROW ' + (e && e.message ? e.message : e));
+                throw e;
+            }
+        };
+    }
+    log('debug ok');
+    log('nwf=' + (window.nwf ? 'yes' : 'NO'));
+    if (typeof Graphics !== 'undefined') {
+        wrap(Graphics, 'initialize', 'Gfx.init');
+        wrap(Graphics, '_createCanvas', 'Gfx.canvas');
+        wrap(Graphics, '_createRenderer', 'Gfx.renderer');
+        wrap(Graphics, '_setupCssFontLoading', 'Gfx.fonts');
+        wrap(Graphics, '_setupEventHandlers', 'Gfx.events');
+        wrap(Graphics, '_setupPixi', 'Gfx.pixi');
+    }
+    if (typeof SceneManager !== 'undefined') {
+        wrap(SceneManager, 'run', 'SceneManager.run');
+        wrap(SceneManager, 'changeScene', 'SceneManager.change');
+    }
+    if (typeof DataManager !== 'undefined') {
+        wrap(DataManager, 'loadDatabase', 'Data.loadDatabase');
+        wrap(DataManager, 'loadDataFile', 'Data.file');
+        wrap(DataManager, 'loadGlobalInfo', 'Data.globalInfo');
+    }
+    if (typeof SoundManager !== 'undefined') {
+        wrap(SoundManager, 'preloadImportantSounds', 'Sound.preload');
+    }
+    if (typeof PluginManager !== 'undefined') {
+        var origLoad = PluginManager.loadScript;
+        PluginManager.loadScript = function (name) {
+            log('plugin ' + name);
+            origLoad.call(this, name);
+            var list = document.getElementsByTagName('script');
+            var el = list[list.length - 1];
+            if (el && el.tagName === 'SCRIPT') {
+                el.addEventListener('load', function () { log('  loaded ' + name); }, false);
+            }
+        };
+    }
+    window.addEventListener('load', function () { log('window load'); }, false);
+    var tick = 0;
+    window.setInterval(function () {
+        tick++;
+        var scene = '-';
+        try {
+            if (SceneManager._scene && SceneManager._scene.constructor) {
+                scene = SceneManager._scene.constructor.name || '?';
+            }
+        } catch (e) {}
+        var frames = '-';
+        try { frames = Graphics.frameCount; } catch (e) {}
+        var db = '?';
+        try { db = DataManager.isDatabaseLoaded() ? 'y' : 'n'; } catch (e) {}
+        var map = '-';
+        try { if (typeof $gameMap !== 'undefined' && $gameMap && $gameMap.mapId) map = $gameMap.mapId(); } catch (e) {}
+        var audio = '-';
+        try { if (typeof SoundManager !== 'undefined') audio = SoundManager._audioType || '-'; } catch (e) {}
+        status('t=' + tick + 's f=' + frames + ' db=' + db + ' map=' + map +
+            ' scene=' + scene + ' audio=' + audio +
+            ' pads=' + (window.__wiiuCompat ? window.__wiiuCompat.bound() : '-'));
+    }, 1000);
+})();
+"""
+
+
+def patch_index(out_dir):
+    path = out_dir / "index.html"
+    text = path.read_text(encoding="utf-8")
+    poly_tag = '        <script type="text/javascript" src="js/wiiu_polyfills.js"></script>\n'
+    compat_tag = '        <script type="text/javascript" src="js/wiiu_compat.js"></script>\n'
+    debug_tag = '        <script type="text/javascript" src="js/wiiu_debug.js"></script>\n'
+    pixi_tag = '        <script type="text/javascript" src="js/libs/pixi.js"></script>'
+    main_tag = '        <script type="text/javascript" src="js/main.js"></script>'
+    if "wiiu_polyfills.js" not in text:
+        text = text.replace(pixi_tag, poly_tag + pixi_tag)
+    if "wiiu_compat.js" not in text:
+        text = text.replace(main_tag, compat_tag + main_tag)
+    # Usun stare elementy debugowania, jesli zostaly w index.html.
+    text = re.sub(r'\s*<!-- wiiu-debug-log -->.*?</script>', '', text, flags=re.S)
+    text = text.replace(debug_tag, '')
+    path.write_text(text, encoding="utf-8")
+
+
+POLYFILLS = r"""/* ES5 polyfills for the older WebKit used by NWF. Loaded before pixi.js. */
+(function () {
+    'use strict';
+    if (!Function.prototype.bind) {
+        Function.prototype.bind = function (oThis) {
+            if (typeof this !== 'function') {
+                throw new TypeError('Function.prototype.bind - not callable');
+            }
+            var aArgs = Array.prototype.slice.call(arguments, 1);
+            var fToBind = this;
+            var fNOP = function () {};
+            var fBound = function () {
+                return fToBind.apply(this instanceof fNOP ? this : oThis,
+                    aArgs.concat(Array.prototype.slice.call(arguments)));
+            };
+            if (this.prototype) fNOP.prototype = this.prototype;
+            fBound.prototype = new fNOP();
+            return fBound;
+        };
+    }
+    if (!Object.assign) {
+        Object.assign = function (target) {
+            if (target === null || target === undefined) {
+                throw new TypeError('Cannot convert undefined or null to object');
+            }
+            var to = Object(target);
+            for (var i = 1; i < arguments.length; i++) {
+                var src = arguments[i];
+                if (src !== null && src !== undefined) {
+                    for (var key in src) {
+                        if (Object.prototype.hasOwnProperty.call(src, key)) {
+                            to[key] = src[key];
+                        }
+                    }
+                }
+            }
+            return to;
+        };
+    }
+    if (!Array.prototype.indexOf) {
+        Array.prototype.indexOf = function (search, from) {
+            var len = this.length >>> 0;
+            var i = Number(from) || 0;
+            if (i < 0) i = Math.max(0, len + i);
+            for (; i < len; i++) {
+                if (i in this && this[i] === search) return i;
+            }
+            return -1;
+        };
+    }
+    if (!Array.prototype.forEach) {
+        Array.prototype.forEach = function (fn, thisArg) {
+            for (var i = 0, len = this.length >>> 0; i < len; i++) {
+                if (i in this) fn.call(thisArg, this[i], i, this);
+            }
+        };
+    }
+    if (!Array.prototype.includes) {
+        Array.prototype.includes = function (search, from) {
+            return this.indexOf(search, from || 0) !== -1;
+        };
+    }
+    if (!String.prototype.trim) {
+        String.prototype.trim = function () {
+            return this.replace(/^\s+|\s+$/g, '');
+        };
+    }
+    if (!String.prototype.includes) {
+        String.prototype.includes = function (search, pos) {
+            return this.indexOf(search, pos || 0) !== -1;
+        };
+    }
+    if (!String.prototype.startsWith) {
+        String.prototype.startsWith = function (search, pos) {
+            pos = pos || 0;
+            return this.substring(pos, pos + search.length) === search;
+        };
+    }
+    if (!Array.from) {
+        Array.from = function (obj, mapFn, thisArg) {
+            var out = [];
+            var len = obj && obj.length ? obj.length >>> 0 : 0;
+            for (var i = 0; i < len; i++) {
+                out.push(mapFn ? mapFn.call(thisArg, obj[i], i) : obj[i]);
+            }
+            return out;
+        };
+    }
+    if (!Math.trunc) {
+        Math.trunc = function (x) { return x < 0 ? Math.ceil(x) : Math.floor(x); };
+    }
+    if (!Math.sign) {
+        Math.sign = function (x) { return x > 0 ? 1 : (x < 0 ? -1 : x); };
+    }
+    if (!Number.isNaN) {
+        Number.isNaN = function (x) { return typeof x === 'number' && x !== x; };
+    }
+    if (!Number.isFinite) {
+        Number.isFinite = function (x) { return typeof x === 'number' && isFinite(x); };
+    }
+    if (!Number.isInteger) {
+        Number.isInteger = function (x) { return typeof x === 'number' && isFinite(x) && Math.floor(x) === x; };
+    }
+    if (!window.performance) {
+        window.performance = {};
+    }
+    if (!window.performance.now) {
+        var startTime = Date.now();
+        window.performance.now = function () { return Date.now() - startTime; };
+    }
+    if (!window.requestAnimationFrame) {
+        window.requestAnimationFrame = window.webkitRequestAnimationFrame ||
+            function (cb) { return window.setTimeout(cb, 1000 / 60); };
+        window.cancelAnimationFrame = window.webkitCancelAnimationFrame ||
+            function (id) { window.clearTimeout(id); };
+    }
+    // Old WebKit has webkitAudioContext with pre-standard method names.
+    (function () {
+        var C = window.webkitAudioContext || window.AudioContext;
+        if (!C || !C.prototype) return;
+        if (!C.prototype.createGain && C.prototype.createGainNode) {
+            C.prototype.createGain = C.prototype.createGainNode;
+        }
+        if (!C.prototype.createGainNode && C.prototype.createGain) {
+            C.prototype.createGainNode = C.prototype.createGain;
+        }
+        if (C.prototype.createBufferSource) {
+            var origCreateBufferSource = C.prototype.createBufferSource;
+            C.prototype.createBufferSource = function () {
+                var node = origCreateBufferSource.apply(this, arguments);
+                try {
+                    var proto = Object.getPrototypeOf(node);
+                    if (!proto.start) {
+                        proto.start = function (when, offset, duration) {
+                            if (typeof offset === 'number' && offset > 0) {
+                                var d = duration;
+                                if (d === null || d === undefined) {
+                                    d = this.buffer ? this.buffer.duration - offset : 0;
+                                }
+                                return this.noteGrainOn(when || 0, offset, d);
+                            }
+                            return this.noteOn(when || 0);
+                        };
+                    }
+                    if (!proto.stop) {
+                        proto.stop = function (when) {
+                            return this.noteOff(when || 0);
+                        };
+                    }
+                } catch (e) {}
+                return node;
+            };
+        }
+    })();
+})();
+"""
+
+SHIM = r"""/* Wii U (Nintendo Web Framework) compatibility shim for Move That Box.
+ * Loaded after RPG Maker classes and plugins, before main.js.
+ */
+(function () {
+    'use strict';
+
+    var NWF = window.nwf;
+    if (!NWF) {
+        return; // Normal browser / NW.js: do not change anything.
+    }
+
+    // --- Show script errors on screen (helps debugging on real hardware) ----
+    window.addEventListener('error', function (evt) {
+        try {
+            if (!evt || (!evt.message && !evt.error)) return;
+            var id = 'wiiu-error-box';
+            var box = document.getElementById(id);
+            if (!box) {
+                box = document.createElement('pre');
+                box.id = id;
+                box.style.cssText = 'position:fixed;left:0;top:0;right:0;z-index:99999;margin:0;' +
+                    'padding:8px;background:rgba(0,0,0,0.85);color:#ff8080;font:12px monospace;' +
+                    'white-space:pre-wrap;pointer-events:none;';
+                document.body.appendChild(box);
+            }
+            box.textContent += (evt.message || String(evt.error)) + ' @ ' +
+                (evt.filename || '?') + ':' + (evt.lineno || '?') + '\n';
+        } catch (e) {}
+    }, true);
+
+    // --- Force formats that Wii U decodes natively --------------------------
+    if (typeof AudioManager !== 'undefined') {
+        AudioManager.audioFileExt = function () { return '__AUDIO_EXT__'; };
+    }
+    if (typeof Game_Interpreter !== 'undefined') {
+        Game_Interpreter.prototype.videoFileExt = function () { return '__VIDEO_EXT__'; };
+    }
+
+    // --- Fill the whole screen (TV and Wii U GamePad) ---------------------
+    // Graphics.initialize() runs in window.onload, so force stretch mode at the
+    // source (otherwise _defaultStretchMode() turns it off again on boot).
+    if (typeof Graphics !== 'undefined') {
+        Graphics._defaultStretchMode = function () { return true; };
+    }
+    try {
+        var css = document.createElement('style');
+        css.textContent = 'html,body{margin:0;padding:0;width:100%;height:100%;' +
+            'overflow:hidden;background:#000;}';
+        (document.head || document.documentElement).appendChild(css);
+    } catch (eCss) {}
+    function fitScreen() {
+        try {
+            if (typeof Graphics === 'undefined' || !Graphics._canvas) return;
+            Graphics._stretchEnabled = true;
+            var c = Graphics._canvas;
+            var w = Math.round(c.width * Graphics._realScale);
+            var h = Math.round(c.height * Graphics._realScale);
+            if (w !== window.innerWidth || h !== window.innerHeight ||
+                    Graphics._realScale === 1) {
+                Graphics._updateAllElements();
+            }
+        } catch (e0) {}
+    }
+    fitScreen();
+    window.addEventListener('resize', fitScreen);
+    window.setTimeout(fitScreen, 300);
+    window.setTimeout(fitScreen, 1500);
+    window.setInterval(fitScreen, 1000);
+
+    // --- Wii U controller -> standard Gamepad API shim ----------------------
+    // RPG Maker MV + QInput poll navigator.getGamepads() every frame.
+    // NWF exposes controller state in nwf.input.*; read it by polling.
+    var pressed = [];
+    var state = [];
+    for (var i = 0; i < 16; i++) {
+        pressed.push(false);
+        state.push({ pressed: false, touched: false, value: 0 });
+    }
+    var fakePad = {
+        index: 0,
+        id: 'Wii U Controller (NWF)',
+        connected: true,
+        mapping: 'standard',
+        timestamp: 0,
+        axes: [0, 0, 0, 0],
+        buttons: state
+    };
+    function refreshPad() {
+        for (var k = 0; k < 16; k++) {
+            state[k].pressed = !!pressed[k];
+            state[k].touched = !!pressed[k];
+            state[k].value = pressed[k] ? 1 : 0;
+        }
+        fakePad.timestamp = Date.now();
+    }
+    function getPads() {
+        return [fakePad];
+    }
+    try {
+        navigator.getGamepads = getPads;
+    } catch (e1) {
+        try {
+            Object.defineProperty(navigator, 'getGamepads', { value: getPads, configurable: true });
+        } catch (e2) {}
+    }
+    if (!navigator.webkitGetGamepads) {
+        try { navigator.webkitGetGamepads = getPads; } catch (e3) {}
+    }
+
+    var cb = NWF.input && NWF.input.ControllerButton;
+
+    var PAD_SPEC = {
+        '0': ['GAMEPAD_A'],
+        '1': ['GAMEPAD_B'],
+        '2': ['GAMEPAD_X'],
+        '3': ['GAMEPAD_Y'],
+        '4': ['GAMEPAD_L'],
+        '5': ['GAMEPAD_R'],
+        '6': ['GAMEPAD_ZL'],
+        '7': ['GAMEPAD_ZR'],
+        '8': ['GAMEPAD_MINUS'],
+        '9': ['GAMEPAD_PLUS'],
+        '10': ['GAMEPAD_L_STICK'],
+        '11': ['GAMEPAD_R_STICK'],
+        '12': ['GAMEPAD_UP'],
+        '13': ['GAMEPAD_DOWN'],
+        '14': ['GAMEPAD_LEFT'],
+        '15': ['GAMEPAD_RIGHT']
+    };
+    var PRO_SPEC = {
+        '0': ['PRO_A'],
+        '1': ['PRO_B'],
+        '2': ['PRO_X'],
+        '3': ['PRO_Y'],
+        '4': ['PRO_L'],
+        '5': ['PRO_R'],
+        '6': ['PRO_ZL'],
+        '7': ['PRO_ZR'],
+        '8': ['PRO_MINUS'],
+        '9': ['PRO_PLUS'],
+        '10': ['PRO_L_STICK'],
+        '11': ['PRO_R_STICK'],
+        '12': ['PRO_UP'],
+        '13': ['PRO_DOWN'],
+        '14': ['PRO_LEFT'],
+        '15': ['PRO_RIGHT']
+    };
+    var REMOTE_SPEC = {
+        '0': ['WII_REMOTE_A'],
+        '1': ['WII_REMOTE_B'],
+        '12': ['WII_REMOTE_UP'],
+        '13': ['WII_REMOTE_DOWN'],
+        '14': ['WII_REMOTE_LEFT'],
+        '15': ['WII_REMOTE_RIGHT']
+    };
+    var stickX = 0;
+    var stickY = 0;
+    var pollCount = 0;
+
+    function pollPad(pad, spec, useStick) {
+        if (!pad || !pad.buttons) return;
+        try {
+            if (pad.connected === false) return;
+        } catch (e4) {}
+        var b = pad.buttons;
+        var val = 0;
+        try {
+            val = (typeof b.buttonValue === 'number') ? b.buttonValue : 0;
+        } catch (e5) {}
+        for (var idx in spec) {
+            if (!Object.prototype.hasOwnProperty.call(spec, idx)) continue;
+            var names = spec[idx];
+            for (var n = 0; n < names.length; n++) {
+                var bit = cb[names[n]];
+                if (typeof bit === 'undefined' || bit === null) continue;
+                var on = false;
+                if (val) {
+                    on = (val & bit) !== 0;
+                }
+                if (!on && typeof b.isButtonPressed === 'function') {
+                    try { on = !!b.isButtonPressed(bit); } catch (e6) {}
+                }
+                if (on) {
+                    pressed[parseInt(idx, 10)] = true;
+                    break;
+                }
+            }
+        }
+        if (useStick && pad.leftStick) {
+            try {
+                var sx = pad.leftStick.movementX;
+                var sy = pad.leftStick.movementY;
+                if (typeof sx === 'number') stickX = sx;
+                if (typeof sy === 'number') stickY = sy;
+            } catch (e7) {}
+        }
+    }
+
+    function pollInput() {
+        if (!cb) return;
+        pollCount++;
+        for (var k = 0; k < 16; k++) pressed[k] = false;
+        stickX = 0;
+        stickY = 0;
+        var N = window.nwf;
+        if (N && N.input) {
+            try {
+                if (N.input.WiiUGamePad && N.input.WiiUGamePad.getController) {
+                    pollPad(N.input.WiiUGamePad.getController(), PAD_SPEC, true);
+                }
+            } catch (e8) {}
+            try {
+                if (N.input.WiiUProController && N.input.WiiUProController.getController) {
+                    pollPad(N.input.WiiUProController.getController(), PRO_SPEC, true);
+                }
+            } catch (e9) {}
+            try {
+                if (N.input.WiiRemote && N.input.WiiRemote.getController) {
+                    var rid = (typeof N.input.WiiRemote.REMOTE_1 !== 'undefined') ?
+                        N.input.WiiRemote.REMOTE_1 : 0;
+                    pollPad(N.input.WiiRemote.getController(rid), REMOTE_SPEC, false);
+                }
+            } catch (e10) {}
+        }
+        // Trzymaj przyciski krzyzaka z drzazki analogowej (prog 0.5).
+        if (stickX < -0.5) pressed[14] = true;
+        if (stickX > 0.5) pressed[15] = true;
+        if (stickY < -0.5) pressed[12] = true;
+        if (stickY > 0.5) pressed[13] = true;
+        fakePad.axes[0] = stickX;
+        fakePad.axes[1] = stickY;
+        refreshPad();
+        syncRpgInput();
+    }
+
+    // Write controller state straight into RPG Maker / QInput key names.
+    // QInput expects $A/$B/$UP/... in Input._currentState; this makes movement
+    // (Input.dir4 -> isPressed) and buffered event keys (isTriggered) work the
+    // same way as on a real gamepad, without waiting for change detection.
+    var RPG_KEYS = [
+        '$A', '$B', '$X', '$Y', '$L1', '$R1', '$L2', '$R2',
+        '$SELECT', '$START', '$L3', '$R3',
+        '$UP', '$DOWN', '$LEFT', '$RIGHT'
+    ];
+    function syncRpgInput() {
+        try {
+            if (typeof Input === 'undefined' || !Input || !Input._currentState) return;
+            for (var i = 0; i < RPG_KEYS.length; i++) {
+                Input._currentState[RPG_KEYS[i]] = !!pressed[i];
+            }
+        } catch (e11) {}
+    }
+
+    pollInput();
+    window.setInterval(pollInput, 16);
+
+    window.__wiiuCompat = {
+        bound: function () { return (cb ? 1 : 0); },
+        pressed: pressed,
+        state: function () {
+            var out = {};
+            try {
+                out.pressed = pressed.slice();
+                out.inner = [window.innerWidth, window.innerHeight];
+                out.stretch = (typeof Graphics !== 'undefined') ? Graphics._stretchEnabled : null;
+                out.realScale = (typeof Graphics !== 'undefined') ? Graphics._realScale : null;
+                var c = document.getElementById('GameCanvas');
+                if (c) out.canvasCss = c.style.width + 'x' + c.style.height;
+                if (typeof Input !== 'undefined' && Input) {
+                    out.latest = Input._latestButton;
+                    out.pressedTime = Input._pressedTime;
+                    out.dir4 = Input._dir4;
+                    out.keys = {};
+                    for (var k in Input._currentState) {
+                        if (Input._currentState[k]) out.keys[k] = true;
+                    }
+                }
+                if (typeof SceneManager !== 'undefined' && SceneManager._scene) {
+                    out.scene = SceneManager._scene.constructor.name;
+                }
+                if (typeof $gameMap !== 'undefined' && $gameMap) out.map = $gameMap.mapId();
+                if (typeof $gameSwitches !== 'undefined' && $gameSwitches) out.sw5 = $gameSwitches.value(5);
+                if (typeof $gamePlayer !== 'undefined' && $gamePlayer) {
+                    out.px = $gamePlayer.x;
+                    out.py = $gamePlayer.y;
+                }
+                var gp = navigator.getGamepads && navigator.getGamepads()[0];
+                if (gp) {
+                    var btns = [];
+                    for (var i = 0; i < gp.buttons.length; i++) {
+                        if (gp.buttons[i].pressed) btns.push(i);
+                    }
+                    out.pad = btns;
+                    out.axes = [gp.axes[0], gp.axes[1]];
+                }
+            } catch (e12) { out.err = String(e12); }
+            return out;
+        }
+    };
+
+    // --- Performance patches for the slow Wii U (Canvas 2D) renderer --------
+    // The Wii U has no WebGL in NWF, so PIXI runs in Canvas 2D mode and the
+    // CPU is slow. These patches remove the biggest per-frame costs:
+    //  - full template pixel pass on every text character,
+    //  - image requests on re-setup of every parallel common event each tick,
+    //  - eval() of every script condition/command each tick,
+    //  - full-screen HUD bitmap redraw on every tiny value change.
+    function patchPerf() {
+        try {
+            // PixelPerfectFont runs getImageData/putImageData over almost the
+            // whole bitmap per text draw. On Wii U this costs ~40 ms per char.
+            if (typeof Bitmap !== 'undefined' && Bitmap.prototype &&
+                    Bitmap.prototype.applyPixelThreshold &&
+                    !Bitmap.prototype.applyPixelThreshold.__wiiuNoop) {
+                var noThreshold = function () {};
+                noThreshold.__wiiuNoop = true;
+                Bitmap.prototype.applyPixelThreshold = noThreshold;
+            }
+
+            // Parallel common events are set up again on every tick and scan
+            // their whole command list for images. Do this once per list.
+            if (typeof Game_Interpreter !== 'undefined' && !Game_Interpreter.__wiiuImagesOnce) {
+                Game_Interpreter.__wiiuImagesOnce = true;
+                var origRequestImages = Game_Interpreter.requestImages;
+                var riCache = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
+                Game_Interpreter.requestImages = function (list, commonList) {
+                    if (!list) return;
+                    if (riCache) {
+                        if (riCache.get(list)) return;
+                        riCache.set(list, true);
+                    } else {
+                        if (list.__wiiuImagesDone) return;
+                        list.__wiiuImagesDone = true;
+                    }
+                    return origRequestImages.call(this, list, commonList);
+                };
+            }
+            if (typeof Game_Interpreter !== 'undefined' &&
+                    Game_Interpreter.prototype && !Game_Interpreter.prototype.__wiiuScriptCache) {
+                Game_Interpreter.prototype.__wiiuScriptCache = true;
+                // Conditional Branch with a script condition: compile once.
+                var orig111 = Game_Interpreter.prototype.command111;
+                var condCache = {};
+                Game_Interpreter.prototype.command111 = function () {
+                    if (this._params[0] === 12) {
+                        var src = this._params[1];
+                        var fn = condCache[src];
+                        if (!fn) {
+                            try {
+                                fn = new Function('return (' + src + ');');
+                                condCache[src] = fn;
+                            } catch (e) { fn = null; }
+                        }
+                        if (fn) {
+                            var result = false;
+                            try { result = !!fn.call(this); } catch (e2) { result = !!eval(src); }
+                            this._branch[this._indent] = result;
+                            if (this._branch[this._indent] === false) this.skipBranch();
+                            return true;
+                        }
+                    }
+                    return orig111.apply(this, arguments);
+                };
+                // Script command (355 + following 655 lines): compile once.
+                var scriptCache = {};
+                Game_Interpreter.prototype.command355 = function () {
+                    var script = this.currentCommand().parameters[0] + '\n';
+                    while (this.nextEventCode() === 655) {
+                        this._index++;
+                        script += this.currentCommand().parameters[0] + '\n';
+                    }
+                    var sfn = scriptCache[script];
+                    if (!sfn) {
+                        try {
+                            sfn = new Function(script);
+                            scriptCache[script] = sfn;
+                        } catch (e3) { sfn = null; }
+                    }
+                    if (sfn) {
+                        try { sfn.call(this); } catch (e4) { eval(script); }
+                        return true;
+                    }
+                    eval(script);
+                    return true;
+                };
+                // Control Variables with a script operand: compile once.
+                var orig122 = Game_Interpreter.prototype.command122;
+                var valCache = {};
+                Game_Interpreter.prototype.command122 = function () {
+                    try {
+                        var p = this._params;
+                        if (p && p[3] === 4) {
+                            var vsrc = p[4];
+                            var vfn = valCache[vsrc];
+                            if (!vfn) {
+                                try {
+                                    vfn = new Function('return (' + vsrc + ');');
+                                    valCache[vsrc] = vfn;
+                                } catch (e5) { vfn = null; }
+                            }
+                            if (vfn) {
+                                var value;
+                                try { value = vfn.call(this); } catch (e6) { value = eval(vsrc); }
+                                p[3] = 0;
+                                p[4] = value;
+                            }
+                        }
+                    } catch (e7) {}
+                    return orig122.apply(this, arguments);
+                };
+            }
+
+            // Parallel events change scratch variables every tick and request a
+            // full map refresh each time. Refresh at most every ~3 ticks.
+            if (typeof Game_Map !== 'undefined' && Game_Map.prototype &&
+                    !Game_Map.prototype.__wiiuRefreshThrottle) {
+                Game_Map.prototype.__wiiuRefreshThrottle = true;
+                var origRefreshIfNeeded = Game_Map.prototype.refreshIfNeeded;
+                var lastMapRefresh = 0;
+                Game_Map.prototype.refreshIfNeeded = function () {
+                    if (!this._needsRefresh) return;
+                    var rnow = Date.now();
+                    if (lastMapRefresh && rnow - lastMapRefresh < 50) return;
+                    lastMapRefresh = rnow;
+                    return origRefreshIfNeeded.call(this);
+                };
+            }
+
+            // GamePad detection common event (64) polls navigator.getGamepads()
+            // every tick with a big command list. Poll it every 10th tick.
+            if (typeof Game_CommonEvent !== 'undefined' && Game_CommonEvent.prototype &&
+                    !Game_CommonEvent.prototype.__wiiuCe64Throttle) {
+                Game_CommonEvent.prototype.__wiiuCe64Throttle = true;
+                var origCommonEventUpdate = Game_CommonEvent.prototype.update;
+                var ce64tick = 0;
+                Game_CommonEvent.prototype.update = function () {
+                    if (this._commonEventId === 64) {
+                        ce64tick++;
+                        if (ce64tick % 10 !== 0) return;
+                    }
+                    return origCommonEventUpdate.call(this);
+                };
+            }
+
+            // WindowLayer.renderCanvas recreated its 1152x648 temp canvas on
+            // every frame (3 MB buffer churn), which caused a 75 ms garbage
+            // collection pause every ~0.35 s. Keep the temp canvas between frames.
+            if (typeof WindowLayer !== 'undefined' && WindowLayer.prototype &&
+                    WindowLayer.prototype.renderCanvas &&
+                    !WindowLayer.prototype.__wiiuKeepTemp) {
+                WindowLayer.prototype.__wiiuKeepTemp = true;
+                WindowLayer.prototype.renderCanvas = function (renderer) {
+                    if (!this.visible || !this.renderable) return;
+                    var tc = this._tempCanvas;
+                    var gw = Graphics.width;
+                    var gh = Graphics.height;
+                    if (!tc) tc = this._tempCanvas = document.createElement('canvas');
+                    if (tc.width !== gw || tc.height !== gh) {
+                        tc.width = gw;
+                        tc.height = gh;
+                    }
+                    var realCtx = renderer.context;
+                    var ctx = tc.getContext('2d');
+                    ctx.save();
+                    ctx.clearRect(0, 0, gw, gh);
+                    ctx.beginPath();
+                    ctx.rect(this.x, this.y, this.width, this.height);
+                    ctx.closePath();
+                    ctx.clip();
+                    renderer.context = ctx;
+                    for (var i = 0; i < this.children.length; i++) {
+                        var child = this.children[i];
+                        if (child._isWindow && child.visible && child.openness > 0) {
+                            this._canvasClearWindowRect(renderer, child);
+                            ctx.save();
+                            child.renderCanvas(renderer);
+                            ctx.restore();
+                        }
+                    }
+                    ctx.restore();
+                    renderer.context = realCtx;
+                    realCtx.setTransform(1, 0, 0, 1, 0, 0);
+                    realCtx.globalCompositeOperation = 'source-over';
+                    realCtx.globalAlpha = 1;
+                    realCtx.drawImage(tc, 0, 0);
+                    for (var j = 0; j < this.children.length; j++) {
+                        if (!this.children[j]._isWindow) {
+                            this.children[j].renderCanvas(renderer);
+                        }
+                    }
+                };
+            }
+
+            // OrangeHud redraws a 1132x628 bitmap for every tiny value change.
+            // Check values ~10x/s and redraw only the lines that changed.
+            if (typeof Window_OrangeHud !== 'undefined' && typeof OrangeHud !== 'undefined' &&
+                    Window_OrangeHud.prototype && OrangeHud._addons &&
+                    !Window_OrangeHud.prototype.__wiiuHudPerf) {
+                Window_OrangeHud.prototype.__wiiuHudPerf = true;
+                Window_OrangeHud.prototype.__wiiuPrimeHud = function () {
+                    var ads = OrangeHud._addons;
+                    var st = {};
+                    for (var lt in ads) {
+                        var ad = ads[lt];
+                        if (!ad || !ad.params || !ad.manager || !ad.manager.getValue) continue;
+                        for (var i = 0; i < ad.params.length; i++) {
+                            var ln = ad.params[i];
+                            if (!(ln.GroupName == this.group.GroupName ||
+                                    (!ln.GroupName && this.group.GroupName == 'main'))) continue;
+                            var k = ad.manager.getKey(ln);
+                            st[lt + ':' + k] = {
+                                v: ad.manager.getValue(ln),
+                                vis: !(ln.SwitchId > 0) || $gameSwitches.value(ln.SwitchId)
+                            };
+                        }
+                    }
+                    this.__wiiuHudState = st;
+                };
+                Window_OrangeHud.prototype.update = function () {
+                    if (!this.visible) return;
+                    var now = Date.now();
+                    if (this.__wiiuHudAt && now - this.__wiiuHudAt < 100) return;
+                    this.__wiiuHudAt = now;
+                    Window_Base.prototype.update.call(this);
+                    try {
+                        if (!this.__wiiuHudState) {
+                            this.refresh();
+                            this.__wiiuPrimeHud();
+                            return;
+                        }
+                        var ads = OrangeHud._addons;
+                        var state = this.__wiiuHudState;
+                        var changed = [];
+                        var full = false;
+                        var self = this;
+                        for (var lt in ads) {
+                            var ad = ads[lt];
+                            if (!ad || !ad.params || !ad.manager) continue;
+                            if (!ad.manager.getValue) {
+                                if (OrangeHud._isDirty) { full = true; break; }
+                                continue;
+                            }
+                            for (var i = 0; i < ad.params.length; i++) {
+                                var ln = ad.params[i];
+                                if (!(ln.GroupName == self.group.GroupName ||
+                                        (!ln.GroupName && self.group.GroupName == 'main'))) continue;
+                                var k = ad.manager.getKey(ln);
+                                var val = ad.manager.getValue(ln);
+                                var vis = !(ln.SwitchId > 0) || $gameSwitches.value(ln.SwitchId);
+                                var st = state[lt + ':' + k];
+                                if (!st) { full = true; break; }
+                                if (vis !== st.vis || (vis && val != st.v)) {
+                                    changed.push({ lt: lt, ln: ln, mgr: ad.manager, key: k, vis: vis, val: val });
+                                    st.vis = vis;
+                                    st.v = val;
+                                }
+                            }
+                            if (full) break;
+                        }
+                        if (full) {
+                            this.refresh();
+                            this.__wiiuPrimeHud();
+                            return;
+                        }
+                        for (var c = 0; c < changed.length; c++) {
+                            var chg = changed[c];
+                            var cln = chg.ln;
+                            var x = cln.X;
+                            var y = cln.Y;
+                            try {
+                                if (cln.VariableX > 0) x = $gameVariables.value(cln.VariableX);
+                                if (cln.VariableY > 0) y = $gameVariables.value(cln.VariableY);
+                            } catch (e8) {}
+                            x = Math.max(0, x - 2);
+                            y = Math.max(0, y - 2);
+                            this.contents.clearRect(x, y, this.contents.width - x, 46);
+                            if (chg.vis) {
+                                try { chg.mgr.drawLine(this, cln); } catch (e9) {}
+                            }
+                            var a2 = ads[chg.lt];
+                            if (a2 && a2.lines) a2.lines[chg.key] = chg.val;
+                        }
+                    } catch (eHud) {
+                        try { this.refresh(); this.__wiiuPrimeHud(); } catch (eHud2) {}
+                    }
+                };
+            }
+        } catch (ePerf) {}
+    }
+    patchPerf();
+    window.setInterval(patchPerf, 500);
+})();
+"""
+
+
+def write_shim(out_dir, audio_ext, video_ext):
+    (out_dir / "js" / "wiiu_polyfills.js").write_text(POLYFILLS, encoding="utf-8")
+    path = out_dir / "js" / "wiiu_compat.js"
+    text = (SHIM
+            .replace("__AUDIO_EXT__", audio_ext)
+            .replace("__VIDEO_EXT__", video_ext))
+    path.write_text(text, encoding="utf-8")
+
+
+def main():
+    if not SRC.is_dir():
+        raise SystemExit("www/ not found")
+    ffmpeg = find_ffmpeg()
+    if OUT.exists():
+        shutil.rmtree(OUT)
+
+    copy_tree(SRC, OUT)
+
+    system = json.loads((SRC / "data" / "System.json").read_text(encoding="utf-8"))
+    key_hex = system.get("encryptionKey", "")
+    decrypted = decrypt_dir(OUT, key_hex) if key_hex else 0
+
+    # NWF runtime ma dekoder Ogg Vorbis (i WAV), nie ma dekodera AAC.
+    audio_ext = ".ogg"
+    video_ext = ".mp4"
+    audio_count = 0
+    if ffmpeg:
+        movie_count = convert_movies(OUT, ffmpeg)
+    else:
+        # No ffmpeg: keep WebM and tell the game to use them.
+        video_ext = ".webm"
+        movie_count = 0
+
+    patch_system(OUT)
+    patch_plugins(OUT)
+    patch_es6(OUT)
+    patch_index(OUT)
+    write_shim(OUT, audio_ext, video_ext)
+    (OUT / "js" / "wiiu_debug.js").write_text(DEBUG_JS, encoding="utf-8")
+
+    # NWF runtime needs its own assets (shaders .gsh, layouts, inspector).
+    # Without assets/shaders the launcher crashes in wksupGfxInitShaderAttribute.
+    runtime_assets = ROOT / "wiiu" / ".tools" / "nwf" / "runtime_assets" / "assets"
+    if runtime_assets.is_dir():
+        shutil.copytree(runtime_assets, OUT / "assets")
+    else:
+        print("UWAGA: brak wiiu/.tools/nwf/runtime_assets/assets (shadery NWF)")
+
+    total = sum(p.stat().st_size for p in OUT.rglob("*") if p.is_file())
+    print("App folder: %s" % OUT)
+    print("Decrypted files: %d" % decrypted)
+    print("Audio converted: %d (ext %s)" % (audio_count, audio_ext))
+    print("Movies converted: %d (ext %s)" % (movie_count, video_ext))
+    print("ffmpeg: %s" % (ffmpeg or "NOT FOUND"))
+    print("Size: %.1f MB" % (total / (1024.0 * 1024.0)))
+
+
+if __name__ == "__main__":
+    main()
